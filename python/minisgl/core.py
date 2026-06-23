@@ -34,12 +34,15 @@ class Req:
     uid: int
     sampling_params: SamplingParams
     cache_handle: BaseCacheHandle
+    rkv_cache_len: int = 0
 
     def __post_init__(self) -> None:
         assert self.input_ids.is_cpu
         self.device_len = len(self.input_ids)
         self.max_device_len = len(self.input_ids) + self.output_len
         assert 0 <= self.cached_len < self.device_len <= self.max_device_len
+        if self.rkv_cache_len == 0:
+            self.rkv_cache_len = self.cached_len
 
     @property
     def remain_len(self) -> int:
@@ -49,8 +52,13 @@ class Req:
     def extend_len(self) -> int:
         return self.device_len - self.cached_len
 
-    def complete_one(self) -> None:
+    def complete_one(self, rkv_cache_len: int | None = None) -> None:
+        extend_len = self.extend_len
         self.cached_len = self.device_len
+        if rkv_cache_len is None:
+            self.rkv_cache_len += extend_len
+        else:
+            self.rkv_cache_len = rkv_cache_len
         self.device_len += 1
 
     def append_host(self, next_token: torch.Tensor) -> None:
@@ -100,6 +108,14 @@ class Batch:
 @dataclass
 class Context:
     page_size: int
+    rkv_enabled: bool = False
+    rkv_budget: int = 1024
+    rkv_buffer: int = 128
+    rkv_window_size: int = 8
+    rkv_kernel_size: int = 7
+    rkv_mix_lambda: float = 0.07
+    rkv_retain_ratio: float = 0.1
+    rkv_retain_direction: str = "last"
     # NOTE: this table always treat page_size = 1
     page_table: torch.Tensor = field(init=False)
     attn_backend: BaseAttnBackend = field(init=False)

@@ -8,6 +8,7 @@ from minisgl.core import Batch, get_global_ctx
 from minisgl.utils import is_sm100_supported
 
 from .base import BaseAttnBackend, BaseAttnMetadata
+from .rkv import R1KV
 from .utils import BaseCaptureData
 
 if TYPE_CHECKING:
@@ -28,6 +29,8 @@ class FAMetadata(BaseAttnMetadata):
     max_seqlen_q: int
 
     page_table: torch.Tensor
+    rkv_source_lens: torch.Tensor | None = None
+    rkv_target_lens: torch.Tensor | None = None
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
         return self.cu_seqlens_q[1 : 1 + bs] - 1
@@ -44,6 +47,102 @@ class FlashAttentionBackend(BaseAttnBackend):
         self.capture_bs: List[int] = []
         self.scale = config.head_dim**-0.5
         self.version = 4 if is_sm100_supported() else 3
+        self.rkv_enabled = ctx.rkv_enabled
+        self.rkv_buffer = ctx.rkv_buffer
+        self.rkv_window_size = ctx.rkv_window_size
+        self.rkv: R1KV | None = None
+        self._rkv_query_cache: dict[int, torch.Tensor] = {}
+        if self.rkv_enabled:
+            self.rkv = R1KV(
+                budget=ctx.rkv_budget,
+                window_size=ctx.rkv_window_size,
+                kernel_size=ctx.rkv_kernel_size,
+                mix_lambda=ctx.rkv_mix_lambda,
+                retain_ratio=ctx.rkv_retain_ratio,
+                retain_direction=ctx.rkv_retain_direction,
+            )
+
+    def _logical_slots(self, page_table: torch.Tensor, length: int) -> torch.Tensor:
+        positions = torch.arange(length, device=page_table.device, dtype=torch.long)
+        page_ids = page_table.index_select(0, positions // self.page_size).long()
+        return page_ids * self.page_size + positions % self.page_size
+
+    def _update_rkv_query_cache(self, q: torch.Tensor, batch: Batch, metadata: FAMetadata) -> None:
+        if not self.rkv_enabled:
+            return
+
+        if batch.is_prefill:
+            cu_seqlens_q = metadata.cu_seqlens_q.detach().cpu().tolist()
+            for i, req in enumerate(batch.padded_reqs):
+                if req.uid < 0:
+                    continue
+                start, end = cu_seqlens_q[i], cu_seqlens_q[i + 1]
+                if end <= start:
+                    continue
+                query_window = q[start:end].detach().permute(1, 0, 2).contiguous()
+                self._rkv_query_cache[req.uid] = query_window[:, -self.rkv_window_size :, :].clone()
+            return
+
+        for i, req in enumerate(batch.padded_reqs):
+            if req.uid < 0:
+                continue
+            cur_query = q[i].detach().unsqueeze(1)
+            prev_query = self._rkv_query_cache.get(req.uid)
+            if prev_query is None:
+                query_window = cur_query
+            else:
+                query_window = torch.cat([prev_query.to(cur_query.device), cur_query], dim=1)
+            self._rkv_query_cache[req.uid] = query_window[:, -self.rkv_window_size :, :].contiguous()
+
+    def _maybe_compress_kvcache(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        batch: Batch,
+        metadata: FAMetadata,
+    ) -> torch.Tensor:
+        if (
+            not self.rkv_enabled
+            or self.rkv is None
+            or batch.is_prefill
+            or metadata.rkv_source_lens is None
+            or metadata.rkv_target_lens is None
+        ):
+            return metadata.cache_seqlens
+
+        source_lens = metadata.rkv_source_lens
+        target_lens = metadata.rkv_target_lens
+        flat_k = k_cache.view(-1, k_cache.shape[2], k_cache.shape[3])
+        flat_v = v_cache.view(-1, v_cache.shape[2], v_cache.shape[3])
+        trigger_len = self.rkv.budget + self.rkv_buffer
+
+        for i, req in enumerate(batch.padded_reqs):
+            if req.uid < 0:
+                continue
+            source_len = int(source_lens[i].item())
+            if source_len <= trigger_len:
+                target_lens[i] = source_len
+                continue
+
+            slots = self._logical_slots(metadata.page_table[i], source_len)
+            key_states = flat_k.index_select(0, slots).permute(1, 0, 2).unsqueeze(0).contiguous()
+            value_states = flat_v.index_select(0, slots).permute(1, 0, 2).unsqueeze(0).contiguous()
+            query_states = self._rkv_query_cache.get(req.uid)
+            if query_states is None:
+                query_states = q[i].detach().unsqueeze(1)
+            query_states = query_states.unsqueeze(0).to(device=key_states.device, dtype=key_states.dtype)
+
+            key_compress, value_compress = self.rkv.update_kv(key_states, query_states, value_states)
+            new_len = key_compress.size(-2)
+            dst_slots = slots[:new_len]
+            flat_k[dst_slots] = key_compress.squeeze(0).permute(1, 0, 2)
+            flat_v[dst_slots] = value_compress.squeeze(0).permute(1, 0, 2)
+            target_lens[i] = new_len
+
+        metadata.cu_seqlens_k[0] = 0
+        metadata.cu_seqlens_k[1:].copy_(target_lens.cumsum(dim=0))
+        return target_lens
 
     def forward(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: Batch
@@ -51,12 +150,20 @@ class FlashAttentionBackend(BaseAttnBackend):
         metadata = batch.attn_metadata
         assert isinstance(metadata, FAMetadata)
         self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
+        self._update_rkv_query_cache(q, batch, metadata)
+        cache_seqlens = self._maybe_compress_kvcache(
+            q=q,
+            k_cache=self.kvcache.k_cache(layer_id),
+            v_cache=self.kvcache.v_cache(layer_id),
+            batch=batch,
+            metadata=metadata,
+        )
         return _fa_sgl_impl(
             q=q,
             k_cache=self.kvcache.k_cache(layer_id),
             v_cache=self.kvcache.v_cache(layer_id),
             page_table=metadata.page_table,
-            cache_seqlens=metadata.cache_seqlens,
+            cache_seqlens=cache_seqlens,
             cu_seqlens_q=metadata.cu_seqlens_q,
             cu_seqlens_k=metadata.cu_seqlens_k,
             max_seqlen_q=metadata.max_seqlen_q,
@@ -69,8 +176,12 @@ class FlashAttentionBackend(BaseAttnBackend):
 
         padded_size = len(reqs)
         seqlens_q = [req.extend_len for req in reqs]
-        seqlens_k = [req.device_len for req in reqs]
-        cached_lens = [req.cached_len for req in reqs]
+        if self.rkv_enabled and batch.is_decode:
+            seqlens_k = [req.rkv_cache_len + req.extend_len for req in reqs]
+            cached_lens = [req.rkv_cache_len for req in reqs]
+        else:
+            seqlens_k = [req.device_len for req in reqs]
+            cached_lens = [req.cached_len for req in reqs]
         max_seqlen_k = max(seqlens_k)
         max_seqlen_q = max(seqlens_q)
         CPU_KWARGS = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
@@ -78,6 +189,8 @@ class FlashAttentionBackend(BaseAttnBackend):
         device = self.kvcache.device
         cache_seqlens = torch.tensor(seqlens_k, **CPU_KWARGS)
         cache_seqlens = cache_seqlens.to(device, non_blocking=True)
+        rkv_source_lens = cache_seqlens.clone() if self.rkv_enabled and batch.is_decode else None
+        rkv_target_lens = cache_seqlens.clone() if self.rkv_enabled and batch.is_decode else None
         cu_seqlens_k = torch.tensor([0] + seqlens_k, **CPU_KWARGS).cumsum_(dim=0)
         cu_seqlens_k = cu_seqlens_k.to(device, non_blocking=True)
 
@@ -102,6 +215,8 @@ class FlashAttentionBackend(BaseAttnBackend):
             max_seqlen_k=max_seqlen_k,
             max_seqlen_q=max_seqlen_q,
             page_table=new_page_table,
+            rkv_source_lens=rkv_source_lens,
+            rkv_target_lens=rkv_target_lens,
         )
 
     def init_capture_graph(self, max_seq_len: int, bs_list: List[int]) -> None:

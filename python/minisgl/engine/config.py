@@ -29,6 +29,14 @@ class EngineConfig:
     use_pynccl: bool = True
     max_seq_len_override: int | None = None
     num_page_override: int | None = None  # if not None, will override the number of pages
+    rkv_enabled: bool = False
+    rkv_budget: int = 1024
+    rkv_buffer: int = 128
+    rkv_window_size: int = 8
+    rkv_kernel_size: int = 7
+    rkv_mix_lambda: float = 0.07
+    rkv_retain_ratio: float = 0.1
+    rkv_retain_direction: str = "last"
 
     @cached_property
     def hf_config(self):

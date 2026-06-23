@@ -195,6 +195,63 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
 
     parser.add_argument(
+        "--enable-rkv",
+        action="store_true",
+        dest="rkv_enabled",
+        help="Enable R-KV decode-time KV cache compression with the FlashAttention backend.",
+    )
+
+    parser.add_argument(
+        "--rkv-budget",
+        type=int,
+        default=ServerArgs.rkv_budget,
+        help="Number of KV tokens retained after each R-KV compression step.",
+    )
+
+    parser.add_argument(
+        "--rkv-buffer",
+        type=int,
+        default=ServerArgs.rkv_buffer,
+        help="Number of fresh decode tokens accumulated before the next R-KV compression step.",
+    )
+
+    parser.add_argument(
+        "--rkv-window-size",
+        type=int,
+        default=ServerArgs.rkv_window_size,
+        help="Recent query/KV window used by R-KV scoring.",
+    )
+
+    parser.add_argument(
+        "--rkv-kernel-size",
+        type=int,
+        default=ServerArgs.rkv_kernel_size,
+        help="Pooling kernel size for R-KV attention scores.",
+    )
+
+    parser.add_argument(
+        "--rkv-mix-lambda",
+        type=float,
+        default=ServerArgs.rkv_mix_lambda,
+        help="Importance-vs-redundancy mixture weight for R-KV scoring.",
+    )
+
+    parser.add_argument(
+        "--rkv-retain-ratio",
+        type=float,
+        default=ServerArgs.rkv_retain_ratio,
+        help="Similarity retention ratio for R-KV redundancy scoring.",
+    )
+
+    parser.add_argument(
+        "--rkv-retain-direction",
+        type=str,
+        default=ServerArgs.rkv_retain_direction,
+        choices=["last", "first", "last_percent", "first_percent"],
+        help="Direction rule used by R-KV similarity retention.",
+    )
+
+    parser.add_argument(
         "--model-source",
         type=str,
         default="huggingface",

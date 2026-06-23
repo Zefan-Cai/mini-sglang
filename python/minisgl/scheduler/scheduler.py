@@ -207,7 +207,10 @@ class Scheduler(SchedulerIOMixin):
         batch.positions = _make_positions(batch, self.device)
         input_mapping = _make_input_tuple(batch, self.device)
         write_mapping = _make_write_tuple(batch, self.device)
-        batch.out_loc = self.engine.page_table[input_mapping]
+        if self.engine.config.rkv_enabled and batch.is_decode:
+            batch.out_loc = _make_rkv_out_loc(batch, self.engine.page_table, self.device)
+        else:
+            batch.out_loc = self.engine.page_table[input_mapping]
         self.engine.attn_backend.prepare_metadata(batch)
         return ForwardInput(
             batch=batch,
@@ -265,3 +268,19 @@ def _make_write_tuple(batch: Batch, device: torch.device) -> Indice2D:
     write_list = [(req.device_len if req.can_decode else -1) for req in batch.reqs]
     write_host = torch.tensor(write_list, dtype=torch.int64, pin_memory=True)
     return mapping_host.to(device, non_blocking=True), write_host.to(device, non_blocking=True)
+
+
+def _make_rkv_out_loc(batch: Batch, page_table: torch.Tensor, device: torch.device) -> torch.Tensor:
+    mapping_host = torch.tensor(
+        [req.table_idx for req in batch.padded_reqs],
+        dtype=torch.int64,
+        pin_memory=True,
+    )
+    logical_pos_host = torch.tensor(
+        [req.rkv_cache_len for req in batch.padded_reqs],
+        dtype=torch.int64,
+        pin_memory=True,
+    )
+    mapping = mapping_host.to(device, non_blocking=True)
+    logical_pos = logical_pos_host.to(device, non_blocking=True)
+    return page_table[mapping, logical_pos]

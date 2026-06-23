@@ -31,6 +31,7 @@ class Engine:
         assert not torch.cuda.is_initialized()
         set_tp_info(rank=config.tp_info.rank, size=config.tp_info.size)
         _adjust_config(config)
+        self.config = config
 
         self.device = torch.device(f"cuda:{config.tp_info.rank}")
         torch.cuda.set_device(self.device)
@@ -39,6 +40,14 @@ class Engine:
         torch.cuda.set_stream(self.stream)
         self.dtype = config.dtype
         self.ctx = Context(config.page_size)
+        self.ctx.rkv_enabled = config.rkv_enabled
+        self.ctx.rkv_budget = config.rkv_budget
+        self.ctx.rkv_buffer = config.rkv_buffer
+        self.ctx.rkv_window_size = config.rkv_window_size
+        self.ctx.rkv_kernel_size = config.rkv_kernel_size
+        self.ctx.rkv_mix_lambda = config.rkv_mix_lambda
+        self.ctx.rkv_retain_ratio = config.rkv_retain_ratio
+        self.ctx.rkv_retain_direction = config.rkv_retain_direction
         set_global_ctx(self.ctx)
 
         self.tp_cpu_group = self._init_communication(config)
@@ -196,8 +205,14 @@ class Engine:
             else:
                 logits = self.model.forward()
 
-        for req in batch.reqs:
-            req.complete_one()
+        rkv_target_lens = getattr(batch.attn_metadata, "rkv_target_lens", None)
+        if config.rkv_enabled and rkv_target_lens is not None:
+            target_lens = rkv_target_lens[: batch.size].detach().cpu().tolist()
+            for req, target_len in zip(batch.reqs, target_lens):
+                req.complete_one(int(target_len))
+        else:
+            for req in batch.reqs:
+                req.complete_one()
 
         next_tokens_gpu = self.sampler.sample(logits[: batch.size], args).to(torch.int32)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
@@ -231,3 +246,13 @@ def _adjust_config(config: EngineConfig):
     if config.model_config.is_moe and config.moe_backend == "auto":
         override("moe_backend", "fused")
         logger.info_rank0(f"Auto-selected MoE backend: {config.moe_backend}")
+
+    if config.rkv_enabled:
+        assert config.rkv_budget > config.rkv_window_size
+        assert config.rkv_buffer >= 1
+        if config.attention_backend != "fa":
+            override("attention_backend", "fa")
+            logger.warning_rank0("R-KV currently uses the FlashAttention backend; overriding attention_backend to 'fa'.")
+        override("cuda_graph_bs", [])
+        override("cuda_graph_max_bs", 0)
+        logger.info_rank0("CUDA graph is disabled because R-KV performs dynamic KV cache compaction.")
